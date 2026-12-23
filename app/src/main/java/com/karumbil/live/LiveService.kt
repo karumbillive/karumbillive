@@ -1,26 +1,31 @@
 package com.karumbil.live
 
 import android.app.*
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.ContentValues
 import android.graphics.*
-import android.provider.MediaStore
-import android.view.*
-import android.widget.*
-import java.io.File
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.opengl.GLES20
 import android.os.*
-import android.widget.Toast
+import android.provider.MediaStore
+import android.view.*
+import android.widget.*
 import com.pedro.common.ConnectChecker
+import com.pedro.encoder.input.gl.render.filters.BaseFilterRender
 import com.pedro.encoder.input.gl.render.filters.`object`.ImageFilterRender
 import com.pedro.encoder.input.sources.audio.*
 import com.pedro.encoder.input.sources.video.NoVideoSource
 import com.pedro.encoder.input.sources.video.ScreenSource
 import com.pedro.encoder.utils.gl.TranslateTo
 import com.pedro.library.generic.GenericStream
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
 
 class LiveService : Service(), ConnectChecker {
     private var stream: GenericStream? = null
@@ -28,6 +33,7 @@ class LiveService : Service(), ConnectChecker {
     private val main = Handler(Looper.getMainLooper())
     private val windows by lazy { getSystemService(WindowManager::class.java) }
     private var panel: LinearLayout? = null
+    private var cropBoxView: View? = null
     private var args: Intent? = null
     private var pauseCover: ImageFilterRender? = null
     private var video: File? = null
@@ -35,6 +41,8 @@ class LiveService : Service(), ConnectChecker {
     private var seconds = 0
     private var finished = false
     private var clock: TextView? = null
+    private var cropRect = RectF(0f, 0f, 1f, 1f)
+
     private val tick = object : Runnable {
         override fun run() {
             if (pauseCover == null) seconds++
@@ -53,6 +61,12 @@ class LiveService : Service(), ConnectChecker {
         if (intent.action == "stop") { finishLive(); return START_NOT_STICKY }
         if (args != null) return START_NOT_STICKY
         args = intent
+        cropRect = RectF(
+            intent.getFloatExtra("crop_left", 0f).coerceIn(0f, 0.9f),
+            intent.getFloatExtra("crop_top", 0f).coerceIn(0f, 0.9f),
+            intent.getFloatExtra("crop_right", 1f).coerceIn(0.1f, 1f),
+            intent.getFloatExtra("crop_bottom", 1f).coerceIn(0.1f, 1f)
+        )
         try {
             notifyRunning()
             @Suppress("DEPRECATION")
@@ -98,6 +112,82 @@ class LiveService : Service(), ConnectChecker {
         windows.addView(panel, lp)
     }
 
+    private fun showCropOverlay() {
+        removeCropOverlay()
+        val metrics = resources.displayMetrics
+        val sw = metrics.widthPixels.toFloat()
+        val sh = metrics.heightPixels.toFloat()
+        val box = object : View(this) {
+            private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = PINK
+                style = Paint.Style.STROKE
+                strokeWidth = 8f
+            }
+            private val dimPaint = Paint().apply {
+                color = Color.argb(120, 0, 0, 0)
+                style = Paint.Style.FILL
+            }
+            private var startX = 0f
+            private var startY = 0f
+            private var dragging = false
+            private var current = RectF(cropRect.left * sw, cropRect.top * sh, cropRect.right * sw, cropRect.bottom * sh)
+
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                canvas.drawRect(0f, 0f, sw, current.top, dimPaint)
+                canvas.drawRect(0f, current.bottom, sw, sh, dimPaint)
+                canvas.drawRect(0f, current.top, current.left, current.bottom, dimPaint)
+                canvas.drawRect(current.right, current.top, sw, current.bottom, dimPaint)
+                canvas.drawRect(current, borderPaint)
+            }
+
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                when (event.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        startX = event.x.coerceIn(0f, sw)
+                        startY = event.y.coerceIn(0f, sh)
+                        dragging = true
+                        current.set(startX, startY, startX + 20f, startY + 20f)
+                        invalidate()
+                    }
+                    MotionEvent.ACTION_MOVE -> if (dragging) {
+                        val ex = event.x.coerceIn(0f, sw)
+                        val ey = event.y.coerceIn(0f, sh)
+                        current.set(minOf(startX, ex), minOf(startY, ey), maxOf(startX, ex), maxOf(startY, ey))
+                        invalidate()
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        dragging = false
+                        if (current.width() > 80f && current.height() > 80f) {
+                            cropRect.set(
+                                (current.left / sw).coerceIn(0f, 0.9f),
+                                (current.top / sh).coerceIn(0f, 0.9f),
+                                (current.right / sw).coerceIn(0.1f, 1f),
+                                (current.bottom / sh).coerceIn(0.1f, 1f)
+                            )
+                            say("Crop area selected")
+                        }
+                    }
+                }
+                return true
+            }
+        }
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        cropBoxView = box
+        windows.addView(box, lp)
+    }
+
+    private fun removeCropOverlay() {
+        cropBoxView?.let { windows.removeView(it) }
+        cropBoxView = null
+    }
+
     private fun text(t: String, size: Float = 16f) = TextView(this).apply {
         text = t; textSize = size; setTextColor(Color.WHITE); gravity = Gravity.CENTER; setPadding(16, 8, 16, 8)
     }
@@ -116,11 +206,23 @@ class LiveService : Service(), ConnectChecker {
             choice.addView(RadioButton(this).apply { id = n + 1; text = name; setTextColor(Color.WHITE) })
         }
         choice.check(1)
-        showPanel(text("Open your video, then start"), choice, text("00:00:00", 28f),
-            row(button("\u25B6 Start", PINK) {
-                portrait = choice.checkedRadioButtonId == 2
-                try { goLive() } catch (e: Exception) { say("Could not start: ${e.message}"); stopSelf() }
-            }, button("Cancel") { stopSelf() }))
+        showPanel(
+            text("Open your video, select area, then start"),
+            choice,
+            row(
+                button("Select Area", BLUE) { showCropOverlay() },
+                button("Reset Crop") { cropRect.set(0f, 0f, 1f, 1f); removeCropOverlay(); say("Crop reset") }
+            ),
+            text("00:00:00", 28f),
+            row(
+                button("\u25B6 Start", PINK) {
+                    portrait = choice.checkedRadioButtonId == 2
+                    removeCropOverlay()
+                    try { goLive() } catch (e: Exception) { say("Could not start: ${e.message}"); stopSelf() }
+                },
+                button("Cancel") { removeCropOverlay(); stopSelf() }
+            )
+        )
     }
 
     private fun showControls() {
@@ -159,6 +261,9 @@ class LiveService : Service(), ConnectChecker {
         when (i.getIntExtra("audio", 0)) {
             0 -> s.changeAudioSource(InternalAudioSource(p))
             2 -> s.changeAudioSource(MixAudioSource(p))
+        }
+        if (cropRect.left > 0.005f || cropRect.top > 0.005f || cropRect.right < 0.995f || cropRect.bottom < 0.995f) {
+            s.getGlInterface().addFilter(CropFilterRender(cropRect.left, cropRect.top, cropRect.right, cropRect.bottom))
         }
         addLogo(s, i.getStringExtra("logo"), i.getIntExtra("corner", 0))
         s.getStreamClient().setReTries(10)
@@ -203,6 +308,7 @@ class LiveService : Service(), ConnectChecker {
         if (finished) return
         finished = true
         main.removeCallbacks(tick)
+        removeCropOverlay()
         stream?.let {
             if (it.isRecording) it.stopRecord()
             if (it.isStreaming) it.stopStream()
@@ -262,11 +368,102 @@ class LiveService : Service(), ConnectChecker {
         finished = true
         main.removeCallbacks(tick)
         main.removeCallbacks(fade)
+        removeCropOverlay()
         panel?.let { windows.removeView(it) }
         panel = null
         stream?.let { if (it.isRecording) it.stopRecord(); if (it.isStreaming) it.stopStream(); it.release() }
         projection?.stop()
         stream = null
         super.onDestroy()
+    }
+
+    private class CropFilterRender(
+        private val left: Float,
+        private val top: Float,
+        private val right: Float,
+        private val bottom: Float
+    ) : BaseFilterRender() {
+        private var program = 0
+        private var positionHandle = 0
+        private var texCoordHandle = 0
+        private var samplerHandle = 0
+        private var cropHandle = 0
+
+        private val vertexShader = """
+            attribute vec4 aPosition;
+            attribute vec2 aTexCoord;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_Position = aPosition;
+                vTexCoord = aTexCoord;
+            }
+        """.trimIndent()
+
+        private val fragmentShader = """
+            precision mediump float;
+            varying vec2 vTexCoord;
+            uniform sampler2D uSampler;
+            uniform vec4 uCrop;
+            void main() {
+                vec2 uv = vec2(
+                    mix(uCrop.x, uCrop.z, vTexCoord.x),
+                    mix(uCrop.y, uCrop.w, vTexCoord.y)
+                );
+                gl_FragColor = texture2D(uSampler, uv);
+            }
+        """.trimIndent()
+
+        private val quadVertices: FloatBuffer = ByteBuffer.allocateDirect(4 * 4 * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+                put(floatArrayOf(
+                    -1f, -1f, 0f, 0f,
+                     1f, -1f, 1f, 0f,
+                    -1f,  1f, 0f, 1f,
+                     1f,  1f, 1f, 1f
+                ))
+                position(0)
+            }
+
+        override fun initGlFilter(context: Context) {
+            val vs = compileShader(GLES20.GL_VERTEX_SHADER, vertexShader)
+            val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentShader)
+            program = GLES20.glCreateProgram().also {
+                GLES20.glAttachShader(it, vs)
+                GLES20.glAttachShader(it, fs)
+                GLES20.glLinkProgram(it)
+            }
+            positionHandle = GLES20.glGetAttribLocation(program, "aPosition")
+            texCoordHandle = GLES20.glGetAttribLocation(program, "aTexCoord")
+            samplerHandle = GLES20.glGetUniformLocation(program, "uSampler")
+            cropHandle = GLES20.glGetUniformLocation(program, "uCrop")
+        }
+
+        override fun drawFilter() {
+            if (program == 0) return
+            GLES20.glUseProgram(program)
+            quadVertices.position(0)
+            GLES20.glVertexAttribPointer(positionHandle, 2, GLES20.GL_FLOAT, false, 16, quadVertices)
+            GLES20.glEnableVertexAttribArray(positionHandle)
+            quadVertices.position(2)
+            GLES20.glVertexAttribPointer(texCoordHandle, 2, GLES20.GL_FLOAT, false, 16, quadVertices)
+            GLES20.glEnableVertexAttribArray(texCoordHandle)
+            GLES20.glUniform1i(samplerHandle, 0)
+            GLES20.glUniform4f(cropHandle, left, top, right, bottom)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        }
+
+        override fun release() {
+            if (program != 0) {
+                GLES20.glDeleteProgram(program)
+                program = 0
+            }
+        }
+
+        private fun compileShader(type: Int, source: String): Int {
+            val shader = GLES20.glCreateShader(type)
+            GLES20.glShaderSource(shader, source)
+            GLES20.glCompileShader(shader)
+            return shader
+        }
     }
 }
