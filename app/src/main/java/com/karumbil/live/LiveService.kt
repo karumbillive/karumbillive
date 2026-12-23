@@ -3,7 +3,12 @@ package com.karumbil.live
 import android.app.*
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.BitmapFactory
+import android.content.ContentValues
+import android.graphics.*
+import android.provider.MediaStore
+import android.view.*
+import android.widget.*
+import java.io.File
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
@@ -21,14 +26,45 @@ class LiveService : Service(), ConnectChecker {
     private var stream: GenericStream? = null
     private var projection: MediaProjection? = null
     private val main = Handler(Looper.getMainLooper())
+    private val windows by lazy { getSystemService(WindowManager::class.java) }
+    private var panel: LinearLayout? = null
+    private var args: Intent? = null
+    private var pauseCover: ImageFilterRender? = null
+    private var video: File? = null
+    private var portrait = false
+    private var seconds = 0
+    private var finished = false
+    private var clock: TextView? = null
+    private val tick = object : Runnable {
+        override fun run() {
+            if (pauseCover == null) seconds++
+            clock?.text = time()
+            main.postDelayed(this, 1000)
+        }
+    }
+    private val fade = Runnable { panel?.alpha = 0.4f }
+
+    private fun time() = "%02d:%02d:%02d".format(seconds / 3600, seconds / 60 % 60, seconds % 60)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent == null || intent.action == "stop") { stopSelf(); return START_NOT_STICKY }
-        if (stream != null) return START_NOT_STICKY
-        notifyRunning()
-        try { start(intent) } catch (e: Exception) { say("തുടങ്ങാനായില്ല: ${e.message}"); stopSelf() }
+        if (intent == null) { stopSelf(); return START_NOT_STICKY }
+        if (intent.action == "stop") { finishLive(); return START_NOT_STICKY }
+        if (args != null) return START_NOT_STICKY
+        args = intent
+        try {
+            notifyRunning()
+            @Suppress("DEPRECATION")
+            val data = intent.getParcelableExtra<Intent>("data")!!
+            val p = getSystemService(MediaProjectionManager::class.java)
+                .getMediaProjection(intent.getIntExtra("code", 0), data)!!
+            p.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() = finishLive()
+            }, main)
+            projection = p
+            showSetup()
+        } catch (e: Exception) { say("Could not start: ${e.message}"); stopSelf() }
         return START_NOT_STICKY
     }
 
@@ -39,44 +75,170 @@ class LiveService : Service(), ConnectChecker {
             Intent(this, LiveService::class.java).setAction("stop"), PendingIntent.FLAG_IMMUTABLE)
         val n = Notification.Builder(this, "live")
             .setSmallIcon(android.R.drawable.presence_video_online)
-            .setContentTitle("കരുമ്പിൽ ലൈവ്")
-            .addAction(Notification.Action.Builder(null, "നിർത്തുക", stop).build())
+            .setContentTitle("Karumbil Live")
+            .addAction(Notification.Action.Builder(null, "Stop", stop).build())
             .build()
         var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
         if (Build.VERSION.SDK_INT >= 30) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         startForeground(1, n, type)
     }
 
-    @Suppress("DEPRECATION")
-    private fun start(i: Intent) {
-        val (w, h, rate) = listOf(
-            Triple(854, 480, 1_500_000), Triple(1280, 720, 3_000_000), Triple(1920, 1080, 5_000_000)
+    private fun showPanel(vararg views: View) {
+        val old = panel
+        val lp = (old?.layoutParams as? WindowManager.LayoutParams) ?: WindowManager.LayoutParams(-2, -2,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.CENTER }
+        main.removeCallbacks(fade)
+        old?.let { windows.removeView(it) }
+        panel = LinearLayout(this).apply {
+            gravity = Gravity.CENTER; orientation = LinearLayout.VERTICAL
+            setPadding(24, 24, 24, 24); background = rounded(0xE6101C36.toInt())
+            views.forEach { addView(it) }
+        }
+        windows.addView(panel, lp)
+    }
+
+    private fun text(t: String, size: Float = 16f) = TextView(this).apply {
+        text = t; textSize = size; setTextColor(Color.WHITE); gravity = Gravity.CENTER; setPadding(16, 8, 16, 8)
+    }
+
+    private fun button(t: String, color: Int = BLUE, run: () -> Unit) = text(t, 18f).apply {
+        background = rounded(color); setPadding(36, 24, 36, 24)
+        layoutParams = LinearLayout.LayoutParams(-2, -2).apply { setMargins(8, 8, 8, 8) }
+        setOnClickListener { run() }
+    }
+
+    private fun row(vararg views: View) = LinearLayout(this).apply { views.forEach { addView(it) } }
+
+    private fun showSetup() {
+        val choice = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+        listOf("Landscape", "Portrait").forEachIndexed { n, name ->
+            choice.addView(RadioButton(this).apply { id = n + 1; text = name; setTextColor(Color.WHITE) })
+        }
+        choice.check(1)
+        showPanel(text("Open your video, then start"), choice, text("00:00:00", 28f),
+            row(button("\u25B6 Start", PINK) {
+                portrait = choice.checkedRadioButtonId == 2
+                try { goLive() } catch (e: Exception) { say("Could not start: ${e.message}"); stopSelf() }
+            }, button("Cancel") { stopSelf() }))
+    }
+
+    private fun showControls() {
+        val time = text(time(), 14f)
+        clock = time
+        showPanel(time, row(
+            button("\u25B6") { pause(false) },
+            button("\u23F8") { pause(true) },
+            button("\u23F9", PINK) { finishLive() }))
+        var x = 0f; var y = 0f
+        time.setOnTouchListener { _, e ->
+            val view = panel!!
+            val lp = view.layoutParams as WindowManager.LayoutParams
+            if (e.action == MotionEvent.ACTION_DOWN) { x = e.rawX - lp.x; y = e.rawY - lp.y; view.alpha = 1f; main.removeCallbacks(fade) }
+            if (e.action == MotionEvent.ACTION_MOVE) { lp.x = (e.rawX - x).toInt(); lp.y = (e.rawY - y).toInt(); windows.updateViewLayout(view, lp) }
+            if (e.action == MotionEvent.ACTION_UP) main.postDelayed(fade, 3000)
+            true
+        }
+        main.postDelayed(fade, 3000)
+    }
+
+    private fun goLive() {
+        val i = args!!
+        val p = projection!!
+        val (w, h, auto) = listOf(
+            Triple(854, 480, 1500), Triple(1280, 720, 3000), Triple(1920, 1080, 5000)
         )[i.getIntExtra("quality", 1)]
-        val portrait = i.getBooleanExtra("portrait", false)
+        val rate = listOf(auto, 2000, 3000, 4500, 6000)[i.getIntExtra("bitrate", 0)] * 1000
+        val fps = if (i.getIntExtra("fps", 0) == 1) 60 else 30
         val s = GenericStream(baseContext, this, NoVideoSource(), MicrophoneSource())
         stream = s
-        s.getGlInterface().setForceRender(true, 30)
-        check(s.prepareVideo(w, h, rate, fps = 30, iFrameInterval = 2, rotation = if (portrait) 90 else 0) &&
-            s.prepareAudio(44100, true, 128_000)) { "ഈ ക്വാളിറ്റി ഫോണിൽ പറ്റില്ല" }
-        val p = getSystemService(MediaProjectionManager::class.java)
-            .getMediaProjection(i.getIntExtra("code", 0), i.getParcelableExtra("data")!!)!!
-        projection = p
+        s.getGlInterface().setForceRender(true, fps)
+        check(s.prepareVideo(w, h, rate, fps = fps, iFrameInterval = 2, rotation = if (portrait) 90 else 0) &&
+            s.prepareAudio(44100, true, 128_000)) { "This quality is not supported on this phone" }
         s.changeVideoSource(ScreenSource(applicationContext, p))
         when (i.getIntExtra("audio", 0)) {
             0 -> s.changeAudioSource(InternalAudioSource(p))
             2 -> s.changeAudioSource(MixAudioSource(p))
         }
-        i.getStringExtra("logo")?.let { addLogo(s, Uri.parse(it), i.getIntExtra("corner", 0), if (portrait) h.toFloat() / w else w.toFloat() / h) }
+        addLogo(s, i.getStringExtra("logo"), i.getIntExtra("corner", 0))
         s.getStreamClient().setReTries(10)
         s.startStream(i.getStringExtra("url")!!)
+        if (i.getBooleanExtra("record", true)) {
+            val file = File(getExternalFilesDir(null), "KarumbilLive_${System.currentTimeMillis()}.mp4")
+            s.startRecord(file.absolutePath) { }
+            video = file
+        }
+        showControls()
+        main.postDelayed(tick, 1000)
     }
 
-    private fun addLogo(s: GenericStream, uri: Uri, corner: Int, frameRatio: Float) {
-        val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } ?: return
+    private fun pause(on: Boolean) {
+        val s = stream ?: return
+        if (on == (pauseCover != null)) return
+        if (on) {
+            val bmp = Bitmap.createBitmap(640, 360, Bitmap.Config.ARGB_8888)
+            Canvas(bmp).apply {
+                drawColor(Color.BLACK)
+                drawText("We will be right back", 320f, 190f,
+                    Paint().apply { color = Color.WHITE; textSize = 40f; textAlign = Paint.Align.CENTER; isAntiAlias = true })
+            }
+            val cover = ImageFilterRender()
+            s.getGlInterface().addFilter(cover)
+            cover.setImage(bmp)
+            cover.setScale(100f, 100f)
+            pauseCover = cover
+        } else {
+            s.getGlInterface().removeFilter(pauseCover!!)
+            pauseCover = null
+        }
+        when (val a = s.audioSource) {
+            is MicrophoneSource -> if (on) a.mute() else a.unMute()
+            is InternalAudioSource -> if (on) a.mute() else a.unMute()
+            is MixAudioSource -> if (on) a.mute() else a.unMute()
+        }
+        say(if (on) "Paused" else "Live again")
+    }
+
+    private fun finishLive() {
+        if (finished) return
+        finished = true
+        main.removeCallbacks(tick)
+        stream?.let {
+            if (it.isRecording) it.stopRecord()
+            if (it.isStreaming) it.stopStream()
+        }
+        val file = video
+        if (file == null || !file.exists()) { stopSelf(); return }
+        showPanel(text("Stream ended  " + time()),
+            row(button("Save video", PINK) { save(file) }, button("Discard") { file.delete(); stopSelf() }))
+    }
+
+    private fun save(file: File) {
+        showPanel(text("Saving..."))
+        Thread {
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, file.name)
+                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/KarumbilLive")
+                }
+                val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)!!
+                contentResolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
+                file.delete()
+                say("Saved to Movies/KarumbilLive")
+            } catch (e: Exception) { say("Save failed: ${e.message}") }
+            main.post { stopSelf() }
+        }.start()
+    }
+
+    private fun addLogo(s: GenericStream, uri: String?, corner: Int) {
+        val bmp = if (uri == null) BitmapFactory.decodeResource(resources, R.drawable.logo)
+            else contentResolver.openInputStream(Uri.parse(uri))?.use { BitmapFactory.decodeStream(it) } ?: return
         val logo = ImageFilterRender()
         s.getGlInterface().addFilter(logo)
         logo.setImage(bmp)
-        val width = 18f // ഫ്രെയിം വീതിയുടെ ശതമാനം
+        val width = listOf(14f, 20f, 28f)[args!!.getIntExtra("size", 0)]
+        val frameRatio = if (portrait) 9f / 16 else 16f / 9
         logo.setScale(width, width * frameRatio * bmp.height / bmp.width)
         logo.setPosition(listOf(TranslateTo.TOP_RIGHT, TranslateTo.TOP_LEFT, TranslateTo.BOTTOM_RIGHT, TranslateTo.BOTTOM_LEFT)[corner])
     }
@@ -84,20 +246,25 @@ class LiveService : Service(), ConnectChecker {
     private fun say(t: String) { main.post { Toast.makeText(applicationContext, t, Toast.LENGTH_LONG).show() } }
 
     override fun onConnectionStarted(url: String) {}
-    override fun onConnectionSuccess() = say("ലൈവ് തുടങ്ങി")
+    override fun onConnectionSuccess() = say("You are live")
     override fun onConnectionFailed(reason: String) {
         main.post {
-            if (stream?.getStreamClient()?.reTry(5000, reason) == true) say("വീണ്ടും കണക്ട് ചെയ്യുന്നു")
-            else { say("കണക്ഷൻ പരാജയപ്പെട്ടു: $reason"); stopSelf() }
+            if (stream?.getStreamClient()?.reTry(5000, reason) == true) say("Reconnecting")
+            else { say("Connection failed: $reason"); finishLive() }
         }
     }
     override fun onNewBitrate(bitrate: Long) {}
     override fun onDisconnect() {}
-    override fun onAuthError() = say("സ്ട്രീം കീ പരിശോധിക്കുക")
+    override fun onAuthError() = say("Check the stream key")
     override fun onAuthSuccess() {}
 
     override fun onDestroy() {
-        stream?.let { if (it.isStreaming) it.stopStream(); it.release() }
+        finished = true
+        main.removeCallbacks(tick)
+        main.removeCallbacks(fade)
+        panel?.let { windows.removeView(it) }
+        panel = null
+        stream?.let { if (it.isRecording) it.stopRecord(); if (it.isStreaming) it.stopStream(); it.release() }
         projection?.stop()
         stream = null
         super.onDestroy()
